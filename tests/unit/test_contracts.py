@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, dataclass
 from types import MappingProxyType
 from typing import Any
 
@@ -20,6 +20,7 @@ from agentbenchkit.contracts import (
     ToolCall,
     TrajectoryEvent,
 )
+from agentbenchkit.contracts.models import _thaw_value
 
 
 def test_schema_version_constant() -> None:
@@ -51,10 +52,11 @@ def test_tool_call_valid_and_deep_immutability() -> None:
 
     assert isinstance(call.arguments, MappingProxyType)
     assert isinstance(call.arguments["filters"], MappingProxyType)
+    assert isinstance(call.result, MappingProxyType)
     assert call.arguments["query"] == "weather"
     assert call.arguments["filters"]["cities"] == ("Paris", "London")
     assert call.arguments["tags"] == frozenset({"fast", "cached"})
-    assert call.result == {"temperatures": [20, 18]}
+    assert call.result == {"temperatures": (20, 18)}
 
     with pytest.raises(FrozenInstanceError):
         call.name = "other"  # type: ignore[misc]
@@ -62,6 +64,8 @@ def test_tool_call_valid_and_deep_immutability() -> None:
         call.arguments["extra"] = 1  # type: ignore[index]
     with pytest.raises(TypeError):
         call.arguments["filters"]["cities"] = ()  # type: ignore[index]
+    with pytest.raises(TypeError):
+        call.result["extra"] = 1  # type: ignore[index]
 
     assert call.to_dict() == {
         "name": "get_weather",
@@ -303,8 +307,19 @@ def test_eval_result_passed_semantics() -> None:
         prompt_tokens=3,
         completion_tokens=4,
     )
+    assert res.total_tokens == 7
     assert res.to_dict()["passed"] is True
+    assert res.to_dict()["total_tokens"] == 7
     assert res.to_dict()["assertions"] == [pass_assert.to_dict()]
+    assert EvalResult(task_id="t2", status="completed").total_tokens is None
+    assert EvalResult(task_id="t3", status="completed", prompt_tokens=3).total_tokens is None
+    assert EvalResult(task_id="t4", status="completed", completion_tokens=4).total_tokens is None
+    assert (
+        EvalResult(
+            task_id="t5", status="completed", prompt_tokens=0, completion_tokens=0
+        ).total_tokens
+        == 0
+    )
 
 
 def test_eval_report_summary_and_empty_suite() -> None:
@@ -358,9 +373,88 @@ def test_eval_report_summary_and_empty_suite() -> None:
         "pass_rate": 0.2,
     }
 
+    with pytest.raises(TypeError):
+        EvalReport()  # type: ignore[call-arg]
     with pytest.raises(ValueError):
         EvalReport(created_at="")
     with pytest.raises(ValueError):
         EvalReport(created_at="2026-01-01T00:00:00Z", schema_version=" ")
     with pytest.raises(FrozenInstanceError):
         report_a.suite_name = "other"  # type: ignore[misc]
+
+
+def test_bytearray_is_frozen_to_bytes() -> None:
+    arg_buf = bytearray(b"hello")
+    res_buf = bytearray(b"world")
+    call = ToolCall(name="bytes_tool", arguments={"payload": arg_buf}, result={"data": res_buf})
+    arg_buf[0] = ord("X")
+    res_buf[0] = ord("Y")
+
+    assert isinstance(call.arguments["payload"], bytes)
+    assert call.arguments["payload"] == b"hello"
+    assert isinstance(call.result["data"], bytes)
+    assert call.result["data"] == b"world"
+
+
+def test_nested_mappingproxy_and_frozen_dataclasses_in_metadata() -> None:
+    @dataclass(frozen=True)
+    class FrozenWrapper:
+        mapping: MappingProxyType[str, Any]
+
+    inner_call = ToolCall(name="lookup", arguments={"id": 1}, result={"ok": True})
+    proxy = MappingProxyType({"nested": [1, 2]})
+    wrapper = FrozenWrapper(mapping=MappingProxyType({"k": "v"}))
+    task = Task(
+        task_id="nested-1",
+        prompt="check",
+        metadata={"call": inner_call, "proxy": proxy, "wrapper": wrapper},
+    )
+
+    assert task.metadata["call"] is inner_call
+    assert isinstance(task.metadata["proxy"], MappingProxyType)
+    assert task.metadata["proxy"]["nested"] == (1, 2)
+    assert task.metadata["wrapper"] is wrapper
+    assert task.to_dict()["metadata"]["call"] == inner_call.to_dict()
+    assert task.to_dict()["metadata"]["proxy"] == {"nested": [1, 2]}
+
+
+def test_cyclic_containers_raise_value_error_and_shared_dag_allowed() -> None:
+    cyclic_meta: dict[str, Any] = {}
+    cyclic_meta["self"] = cyclic_meta
+    with pytest.raises(ValueError, match="cyclic container references are not supported"):
+        Task(task_id="cyc-1", prompt="p", metadata=cyclic_meta)
+
+    cyclic_dict_result: dict[str, Any] = {}
+    cyclic_dict_result["loop"] = cyclic_dict_result
+    with pytest.raises(ValueError, match="cyclic container references are not supported"):
+        ToolCall(name="cyc_dict", arguments={}, result=cyclic_dict_result)
+
+    cyclic_list_result: list[Any] = []
+    cyclic_list_result.append(cyclic_list_result)
+    with pytest.raises(ValueError, match="cyclic container references are not supported"):
+        ToolCall(name="cyc_list", arguments={}, result=cyclic_list_result)
+
+    with pytest.raises(ValueError, match="cyclic container references are not supported"):
+        _thaw_value(cyclic_dict_result)
+
+    shared = [1, 2]
+    dag_task = Task(task_id="dag-1", prompt="p", metadata={"a": shared, "b": shared})
+    shared.append(3)
+    assert dag_task.metadata["a"] == (1, 2)
+    assert dag_task.metadata["b"] == (1, 2)
+
+
+def test_thaw_sorts_mixed_type_mapping_keys_deterministically() -> None:
+    call_a = ToolCall(name="mix", arguments={}, result={"a": 1, 2: "two", None: "none"})
+    call_b = ToolCall(name="mix", arguments={}, result={None: "none", "a": 1, 2: "two"})
+    assert list(call_a.to_dict()["result"].items()) == list(call_b.to_dict()["result"].items())
+
+
+def test_negative_zero_normalized_to_positive_zero() -> None:
+    assertion = AssertionResult(name="z", passed=True, score=-0.0)
+    assert assertion.score is not None
+    assert math.copysign(1.0, assertion.score) == 1.0
+
+    result = EvalResult(task_id="t1", status="completed", duration_ms=-0.0)
+    assert result.duration_ms is not None
+    assert math.copysign(1.0, result.duration_ms) == 1.0

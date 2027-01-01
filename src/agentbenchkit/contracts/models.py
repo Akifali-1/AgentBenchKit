@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, is_dataclass
 from types import MappingProxyType
 from typing import Any, Final, Literal, TypeVar, cast
 
@@ -81,7 +81,8 @@ def _require_finite_float(value: object, field_name: str) -> float:
     result = float(value)
     if not math.isfinite(result):
         raise ValueError(f"{field_name} must be finite, got {value!r}")
-    return 0.0 if result == 0.0 else result
+    # Normalize IEEE-754 -0.0 to +0.0 without floating-point equality comparison.
+    return result + 0.0
 
 
 def _require_optional_non_negative_float(value: object, field_name: str) -> float | None:
@@ -118,42 +119,115 @@ def _require_run_status(value: object) -> RunStatus:
     return cast(RunStatus, value)
 
 
-def _freeze_value(value: Any, context: str) -> Any:
+def _freeze_value(
+    value: Any,
+    context: str,
+    *,
+    require_str_keys: bool = True,
+    _seen: set[int] | None = None,
+) -> Any:
+    seen = set() if _seen is None else _seen
+    if isinstance(value, bytearray):
+        return bytes(value)
     if isinstance(value, Mapping):
-        frozen: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError(f"{context} keys must be strings, got {type(key).__name__}")
-            frozen[key] = _freeze_value(item, f"{context}.{key}")
-        return MappingProxyType(frozen)
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError("cyclic container references are not supported")
+        seen.add(obj_id)
+        try:
+            frozen: dict[Any, Any] = {}
+            for key, item in value.items():
+                if require_str_keys and not isinstance(key, str):
+                    raise TypeError(f"{context} keys must be strings, got {type(key).__name__}")
+                frozen_key = (
+                    key
+                    if isinstance(key, str)
+                    else _freeze_value(key, context, require_str_keys=require_str_keys, _seen=seen)
+                )
+                frozen[frozen_key] = _freeze_value(
+                    item,
+                    f"{context}.{key}",
+                    require_str_keys=require_str_keys,
+                    _seen=seen,
+                )
+            return MappingProxyType(frozen)
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, list | tuple):
-        return tuple(_freeze_value(item, context) for item in value)
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError("cyclic container references are not supported")
+        seen.add(obj_id)
+        try:
+            return tuple(
+                _freeze_value(item, context, require_str_keys=require_str_keys, _seen=seen)
+                for item in value
+            )
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, set | frozenset):
-        return frozenset(_freeze_value(item, context) for item in value)
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError("cyclic container references are not supported")
+        seen.add(obj_id)
+        try:
+            return frozenset(
+                _freeze_value(item, context, require_str_keys=require_str_keys, _seen=seen)
+                for item in value
+            )
+        finally:
+            seen.discard(obj_id)
+    if is_dataclass(value) and not isinstance(value, type):
+        if isinstance(value, _CONTRACT_TYPES):
+            return value
+        if getattr(getattr(value, "__dataclass_params__", None), "frozen", False):
+            return value
     return copy.deepcopy(value)
 
 
 def _freeze_str_mapping(value: object, field_name: str) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(f"{field_name} must be a mapping, got {type(value).__name__}")
-    frozen: dict[str, Any] = {}
-    for key, item in value.items():
-        if not isinstance(key, str):
-            raise TypeError(f"{field_name} keys must be strings, got {type(key).__name__}")
-        frozen[key] = _freeze_value(item, f"{field_name}.{key}")
-    return MappingProxyType(frozen)
+    return cast(Mapping[str, Any], _freeze_value(value, field_name, require_str_keys=True))
 
 
-def _thaw_value(value: Any) -> Any:
+def _thaw_value(value: Any, *, _seen: set[int] | None = None) -> Any:
+    seen = set() if _seen is None else _seen
+    if isinstance(value, _CONTRACT_TYPES):
+        return value.to_dict()
     if isinstance(value, Mapping):
-        if all(isinstance(key, str) for key in value):
-            return {key: _thaw_value(value[key]) for key in sorted(value)}
-        return {key: _thaw_value(item) for key, item in value.items()}
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError("cyclic container references are not supported")
+        seen.add(obj_id)
+        try:
+            sorted_keys = (
+                sorted(value)
+                if all(isinstance(key, str) for key in value)
+                else sorted(value, key=lambda key: (type(key).__name__, repr(key)))
+            )
+            return {key: _thaw_value(value[key], _seen=seen) for key in sorted_keys}
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, tuple | list):
-        return [_thaw_value(item) for item in value]
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError("cyclic container references are not supported")
+        seen.add(obj_id)
+        try:
+            return [_thaw_value(item, _seen=seen) for item in value]
+        finally:
+            seen.discard(obj_id)
     if isinstance(value, frozenset | set):
-        thawed = [_thaw_value(item) for item in value]
-        return sorted(thawed, key=lambda item: (type(item).__name__, repr(item)))
+        obj_id = id(value)
+        if obj_id in seen:
+            raise ValueError("cyclic container references are not supported")
+        seen.add(obj_id)
+        try:
+            thawed = [_thaw_value(item, _seen=seen) for item in value]
+            return sorted(thawed, key=lambda item: (type(item).__name__, repr(item)))
+        finally:
+            seen.discard(obj_id)
     return value
 
 
@@ -200,7 +274,11 @@ class ToolCall:
             "arguments",
             _freeze_str_mapping(self.arguments, "arguments"),
         )
-        object.__setattr__(self, "result", copy.deepcopy(self.result))
+        object.__setattr__(
+            self,
+            "result",
+            _freeze_value(self.result, "result", require_str_keys=False),
+        )
         object.__setattr__(self, "error", _require_optional_str(self.error, "error"))
         object.__setattr__(
             self,
@@ -214,7 +292,12 @@ class ToolCall:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a deterministic JSON-serializable representation."""
+        """Return a deterministic dict representation.
+
+        The output is JSON-serializable when ``arguments``, ``result``, and their
+        nested keys/values contain only JSON-compatible types (note that
+        ``bytes`` values and non-string keys in ``result`` are preserved).
+        """
         return {
             "name": self.name,
             "arguments": _thaw_mapping(self.arguments),
@@ -478,6 +561,13 @@ class EvalResult:
         """
         return self.status == "completed" and all(assertion.passed for assertion in self.assertions)
 
+    @property
+    def total_tokens(self) -> int | None:
+        """Return ``prompt_tokens + completion_tokens`` when both are known, else ``None``."""
+        if self.prompt_tokens is None or self.completion_tokens is None:
+            return None
+        return self.prompt_tokens + self.completion_tokens
+
     def to_dict(self) -> dict[str, Any]:
         """Return a deterministic JSON-serializable representation."""
         return {
@@ -490,6 +580,7 @@ class EvalResult:
             "output": self.output,
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
         }
 
 
@@ -497,9 +588,9 @@ class EvalResult:
 class EvalReport:
     """Immutable report aggregating task evaluation results for a suite."""
 
+    created_at: str
     schema_version: str = SCHEMA_VERSION
     suite_name: str = ""
-    created_at: str = ""
     results: tuple[EvalResult, ...] = ()
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
@@ -575,3 +666,14 @@ class EvalReport:
             "results": [result.to_dict() for result in self.results],
             "metadata": _thaw_mapping(self.metadata),
         }
+
+
+_CONTRACT_TYPES: Final[tuple[type[Any], ...]] = (
+    ToolCall,
+    TrajectoryEvent,
+    Task,
+    AgentRun,
+    AssertionResult,
+    EvalResult,
+    EvalReport,
+)
