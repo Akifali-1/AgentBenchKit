@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import time
 from types import MappingProxyType
 from typing import Any
 
@@ -37,9 +38,36 @@ def _fake_aws_key() -> str:
     return "AKIA" + "FAKEEXAMPLE00000"
 
 
-def _fake_pem_block() -> str:
-    header = "-----BEGIN " + "FAKE PRIVATE KEY-----"
-    footer = "-----END " + "FAKE PRIVATE KEY-----"
+def _fake_aws_sts_key() -> str:
+    return "ASIA" + "FAKEEXAMPLE00000"
+
+
+def _fake_google_key() -> str:
+    return "AIza" + "FAKE_EXAMPLE_KEY_000000"
+
+
+def _fake_slack_token(kind: str = "b") -> str:
+    return f"xox{kind}-" + "000000000-FAKEEXAMPLE"
+
+
+def _fake_gh_token(prefix: str) -> str:
+    return f"{prefix}_" + "FAKEtokenExample000000000000"
+
+
+def _fake_hf_token() -> str:
+    return "hf_" + "FAKEhuggingFaceExample0000"
+
+
+def _fake_jwt() -> str:
+    part1 = "eyJ" + "hbGciOiJIUzI1NiJ9"
+    part2 = "eyJ" + "zdWIiOiJmYWtlLXVzZXIifQ"
+    part3 = "ZmFrZVNpZ25hdHVyZTAwMDA"
+    return f"{part1}.{part2}.{part3}"
+
+
+def _fake_pem_block(label: str = "FAKE ") -> str:
+    header = "-----BEGIN " + f"{label}PRIVATE KEY-----"
+    footer = "-----END " + f"{label}PRIVATE KEY-----"
     return f"{header}\nMIIFAKE000000000000000000\n{footer}"
 
 
@@ -86,6 +114,15 @@ def test_public_exports_match_module() -> None:
         "rsa_private_key",
         "secret",
         "webhook_secret",
+        "webhookSecret",
+        "signingSecret",
+        "myAPISecret",
+        "github_token",
+        "slack_token",
+        "jwt_token",
+        "session_cookie",
+        "botSlackToken",
+        "app_session_cookie",
         "token",
         "credential",
         "credentials",
@@ -345,3 +382,179 @@ def test_cyclic_references_and_shared_dags() -> None:
     ]
     assert result_dag[0] is not result_dag[1]
     assert shared == {"password": "fake-password-value", "mode": "test"}
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("error: api_key: secret123", "error: api_key: [REDACTED]"),
+        ("note: ok, api_key: fake123", "note: ok, api_key: [REDACTED]"),
+        (
+            "Headers: Authorization: CustomScheme rawval",
+            "Headers: Authorization: [REDACTED]",
+        ),
+        (
+            "Request failed: X-API-Key: fake-header-val",
+            "Request failed: X-API-Key: [REDACTED]",
+        ),
+        ("status: 401, password: myvalue123", "status: 401, password: [REDACTED]"),
+        ("INFO: client_secret: supersecret", "INFO: client_secret: [REDACTED]"),
+        ("X-API-Key:fake-val", "X-API-Key:[REDACTED]"),
+        ('api_key: "quoted secret, value"', 'api_key: "[REDACTED]"'),
+        ("api_key: 'single quoted'", "api_key: '[REDACTED]'"),
+        ("token://example.invalid/path", "token://example.invalid/path"),
+    ],
+)
+def test_inline_headers_same_line_and_no_space(raw: str, expected: str) -> None:
+    assert redact_secrets(raw) == expected
+
+
+def test_pem_unclosed_headers_are_linear_time() -> None:
+    unclosed = ("-----BEGIN " + "PRIVATE KEY-----") * 4000
+    start = time.perf_counter()
+    assert redact_secrets(unclosed) == unclosed
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    assert elapsed_ms < 20.0
+
+    mixed = ("-----BEGIN " + "PRIVATE KEY-----") * 2000 + ("-----END " + "PRIVATE KEY-----")
+    assert redact_secrets(mixed) == "[REDACTED]"
+
+    cert = "-----BEGIN CERTIFICATE-----\nMIIFAKE0000\n-----END CERTIFICATE-----"
+    assert redact_secrets(cert) == cert
+    assert redact_secrets(_fake_pem_block("RSA ")) == "[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ('password="my secret pass"', 'password="[REDACTED]"'),
+        ("api_key='abc 123'", "api_key='[REDACTED]'"),
+        (
+            '{"api_key": "fake123456", "password": "hunter2"}',
+            '{"api_key": "[REDACTED]", "password": "[REDACTED]"}',
+        ),
+        (
+            '{"api_key": "fake123456", "total_tokens": 42, "prompt_tokens": "10"}',
+            '{"api_key": "[REDACTED]", "total_tokens": 42, "prompt_tokens": "10"}',
+        ),
+        (
+            '{"password": "my \\"secret\\" pass"}',
+            '{"password": "[REDACTED]"}',
+        ),
+        (
+            '{"authorization": "Bearer fakeTok123"}',
+            '{"authorization": "[REDACTED]"}',
+        ),
+        (
+            "{'api_key': 'fake123456', 'password': 'hunter2'}",
+            "{'api_key': '[REDACTED]', 'password': '[REDACTED]'}",
+        ),
+        ("(api_key=abc123)", "(api_key=[REDACTED])"),
+        ("[password=hunter2]", "[password=[REDACTED]]"),
+        ("{client_secret=fake123}", "{client_secret=[REDACTED]}"),
+        ('(api_key="abc 123")', '(api_key="[REDACTED]")'),
+    ],
+)
+def test_quoted_kv_json_strings_and_grouped_delimiters(raw: str, expected: str) -> None:
+    assert redact_secrets(raw) == expected
+
+
+@pytest.mark.parametrize("bad_extra", ["secret", b"secret"])
+def test_extra_keys_rejects_bare_str_or_bytes(bad_extra: Any) -> None:
+    with pytest.raises(TypeError):
+        is_sensitive_key("secret", extra_keys=bad_extra)
+    with pytest.raises(TypeError):
+        redact_secrets({"secret": "val"}, extra_keys=bad_extra)
+
+
+def test_extended_secret_prefix_and_jwt_patterns() -> None:
+    text = (
+        f"google={_fake_google_key()} "
+        f"slackb={_fake_slack_token('b')} "
+        f"slackp={_fake_slack_token('p')} "
+        f"sts={_fake_aws_sts_key()} "
+        f"ghs={_fake_gh_token('ghs')} "
+        f"ghu={_fake_gh_token('ghu')} "
+        f"ghr={_fake_gh_token('ghr')} "
+        f"hf={_fake_hf_token()} "
+        f"jwt={_fake_jwt()}"
+    )
+    assert redact_secrets(text) == (
+        "google=[REDACTED] slackb=[REDACTED] slackp=[REDACTED] sts=[REDACTED] "
+        "ghs=[REDACTED] ghu=[REDACTED] ghr=[REDACTED] hf=[REDACTED] jwt=[REDACTED]"
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "https://alice:fakePass123@example.invalid/path",
+            "https://alice:[REDACTED]@example.invalid/path",
+        ),
+        (
+            "redis://:fakeRedisPass@cache.internal:6379/0",
+            "redis://:[REDACTED]@cache.internal:6379/0",
+        ),
+        (
+            "https://api_key:fakePass@example.invalid/path",
+            "https://api_key:[REDACTED]@example.invalid/path",
+        ),
+        (
+            "https://example.invalid:8443/path",
+            "https://example.invalid:8443/path",
+        ),
+        (
+            "https://example.invalid/path?email=user@host",
+            "https://example.invalid/path?email=user@host",
+        ),
+    ],
+)
+def test_url_userinfo_redaction(raw: str, expected: str) -> None:
+    assert redact_secrets(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "Basic Settings",
+        "Basic configuration",
+        "Basic Information",
+        "basic parameters",
+        "BASIC OVERVIEW",
+    ],
+)
+def test_basic_auth_ignores_plain_english_phrases(phrase: str) -> None:
+    assert redact_secrets(phrase) == phrase
+
+
+def test_basic_auth_redacts_unpadded_mixed_case_base64() -> None:
+    unpadded = "dXNlcj" + "pwYXNz"
+    assert redact_secrets(f"Authorization: Basic {unpadded}") == ("Authorization: Basic [REDACTED]")
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    ["[REDACTED]", "[REDACTED BY POLICY]", "REDACTED BY POLICY"],
+)
+def test_idempotency_with_spaced_replacements_and_auth_kv(replacement: str) -> None:
+    auth_kv = "Authorization=Bearer fakeToken12345"
+    once_auth = redact_secrets(auth_kv, replacement=replacement)
+    assert once_auth == f"Authorization=Bearer {replacement}"
+    assert redact_secrets(once_auth, replacement=replacement) == once_auth
+
+    fake_basic = "dXNlcjp" + "mYWtlLXBhc3M="
+    samples = [
+        "https://example.invalid/run?api_key=abc123&mode=test",
+        'password="my secret pass"',
+        '{"api_key": "fake123456", "password": "hunter2"}',
+        "error: api_key: fake123, mode: eval",
+        "Authorization: Bearer fakeToken12345",
+        f"Authorization: Basic {fake_basic}",
+        "https://alice:fakePass123@example.invalid/path",
+        "(api_key=abc123)",
+    ]
+    for sample in samples:
+        once = redact_secrets(sample, replacement=replacement)
+        twice = redact_secrets(once, replacement=replacement)
+        assert twice == once, f"Not idempotent for {sample!r} with {replacement!r}"
