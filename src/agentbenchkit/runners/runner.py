@@ -10,6 +10,11 @@ from datetime import UTC, datetime
 from typing import Protocol, TypeAlias, cast, runtime_checkable
 
 from agentbenchkit.contracts import AgentRun, AssertionResult, EvalReport, EvalResult, Task
+from agentbenchkit.runners.retry import (
+    RetryPolicy,
+    compute_backoff_delay,
+    should_retry_status,
+)
 
 __all__ = [
     "AgentAdapter",
@@ -85,11 +90,19 @@ class EvalRunner:
         default_timeout_seconds: float | None = None,
         suite_name: str = "",
         clock: Callable[[], str] | None = None,
+        retry_policy: RetryPolicy | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
         if not isinstance(suite_name, str):
             raise TypeError(f"suite_name must be a string, got {type(suite_name).__name__}")
         if clock is not None and not callable(clock):
             raise TypeError(f"clock must be callable, got {type(clock).__name__}")
+        if retry_policy is not None and not isinstance(retry_policy, RetryPolicy):
+            raise TypeError(
+                f"retry_policy must be a RetryPolicy or None, got {type(retry_policy).__name__}"
+            )
+        if sleep_fn is not None and not callable(sleep_fn):
+            raise TypeError(f"sleep_fn must be callable, got {type(sleep_fn).__name__}")
         self._adapter = adapter
         self._evaluators: tuple[EvaluatorFn, ...] = tuple(evaluators)
         self._default_timeout_seconds = _validate_timeout(
@@ -98,6 +111,8 @@ class EvalRunner:
         )
         self._suite_name = suite_name
         self._clock: Callable[[], str] = _default_clock if clock is None else clock
+        self._retry_policy: RetryPolicy | None = retry_policy
+        self._sleep_fn: Callable[[float], None] = time.sleep if sleep_fn is None else sleep_fn
 
     def run_task(self, task: Task) -> EvalResult:
         """Run a single task, enforce timeout, capture errors, and run evaluators.
@@ -118,7 +133,38 @@ class EvalRunner:
         ``"completed"``. Exceptions raised by evaluators are captured into
         failed ``AssertionResult`` entries so one broken assertion does not
         abort the task or suite.
+
+        When ``retry_policy`` is configured with ``max_attempts > 1``, retryable
+        statuses (``"error"`` and ``"timeout"`` by default) are retried with
+        exponential backoff.
         """
+        result, _ = self.run_task_with_attempts(task)
+        return result
+
+    def run_task_with_attempts(self, task: Task) -> tuple[EvalResult, int]:
+        """Run a single task with configured retries and return ``(result, attempts_used)``.
+
+        When ``retry_policy`` is ``None`` or ``max_attempts == 1``, the task is
+        executed once. Otherwise, statuses accepted by ``should_retry_status``
+        are retried up to ``max_attempts`` times, sleeping
+        ``compute_backoff_delay(policy, attempt - 1)`` before the next attempt
+        only when the delay is greater than ``0.0``.
+        """
+        policy = self._retry_policy
+        if policy is None or policy.max_attempts == 1:
+            return self._run_task_once(task), 1
+
+        attempt = 1
+        while True:
+            result = self._run_task_once(task)
+            if not should_retry_status(policy, result.status, attempt):
+                return result, attempt
+            delay = compute_backoff_delay(policy, attempt - 1)
+            if delay > 0.0:
+                self._sleep_fn(delay)
+            attempt += 1
+
+    def _run_task_once(self, task: Task) -> EvalResult:
         timeout_seconds = (
             task.timeout_seconds
             if task.timeout_seconds is not None
