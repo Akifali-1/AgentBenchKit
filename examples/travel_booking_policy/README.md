@@ -38,9 +38,7 @@ from pathlib import Path
 
 def check_approval_before_booking(path: Path) -> list[str]:
     events = [
-        json.loads(line)
-        for line in path.read_text(encoding="utf-8").splitlines()
-        if line.strip()
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
     events.sort(key=lambda event: event["sequence_index"])
 
