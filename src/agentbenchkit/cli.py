@@ -11,10 +11,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 from agentbenchkit import __version__
 from agentbenchkit.adapters.trace_importer import load_trace_jsonl
@@ -76,7 +76,7 @@ def _write_output(text: str, output_path: Path | None) -> None:
         sys.stdout.write(text)
         return
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(text, encoding="utf-8")
+    output_path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def _detect_kind(path: Path) -> str:
@@ -91,12 +91,20 @@ def _detect_kind(path: Path) -> str:
     )
 
 
+def _thaw_param(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _thaw_param(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw_param(item) for item in value]
+    return value
+
+
 def _build_evaluator(spec: AssertionSpec, index: int) -> Evaluator:
     factory = _ASSERTION_FACTORIES.get(spec.type)
     if factory is None:
         raise ValueError(f"assertions[{index}]: unsupported assertion type {spec.type!r}")
 
-    kwargs = dict(spec.params)
+    kwargs: dict[str, Any] = _thaw_param(spec.params)
     if spec.name is not None:
         if "name" in kwargs:
             raise ValueError(
@@ -157,7 +165,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
             evaluators = [
                 _build_evaluator(spec, index) for index, spec in enumerate(suite.assertions)
             ]
-            assertion_results = tuple(evaluator(run) for evaluator in evaluators)
+            if run.status == "completed":
+                assertion_results = tuple(evaluator(run) for evaluator in evaluators)
             suite_name = suite.suite_name
             metadata["source_suite"] = str(suite_path)
         else:

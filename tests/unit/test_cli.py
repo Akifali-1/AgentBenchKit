@@ -268,6 +268,83 @@ def test_run_bad_assertion_params_returns_2(
     assert "assertions[0]" in capsys.readouterr().err
 
 
+def test_run_thaws_nested_assertion_params(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    trace = [
+        {
+            "trace_id": "nested-task",
+            "event_type": "policy_check",
+            "sequence_index": 0,
+            "timestamp": "2026-01-01T00:00:01Z",
+            "attributes": {"approval_context": {"level": "manager", "tags": ["urgent"]}},
+        },
+        {
+            "trace_id": "nested-task",
+            "event_type": "tool_call",
+            "sequence_index": 1,
+            "timestamp": "2026-01-01T00:00:02Z",
+            "tool_name": "create_reservation",
+            "arguments": {"traveler_id": "traveler-example", "nested": {"tier": "demo"}},
+            "result": {"ok": True},
+        },
+    ]
+    suite = _valid_suite(
+        assertions=[
+            {
+                "type": "tool_called",
+                "params": {
+                    "tool_name": "create_reservation",
+                    "expected_args": {
+                        "traveler_id": "traveler-example",
+                        "nested": {"tier": "demo"},
+                    },
+                },
+            },
+            {
+                "type": "require_state_before_tool",
+                "params": {
+                    "tool_name": "create_reservation",
+                    "state_key": "approval_context",
+                    "allowed_values": [{"level": "manager", "tags": ["urgent"]}],
+                    "blocked_values": [{"level": "none", "tags": []}],
+                },
+            },
+        ]
+    )
+    trace_file = _write_jsonl(tmp_path / "nested.jsonl", trace)
+    suite_file = _write_json(tmp_path / "nested_suite.json", suite)
+
+    exit_code = main(["run", str(trace_file), "--suite", str(suite_file)])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assertions = payload["results"][0]["assertions"]
+    assert len(assertions) == 2
+    assert all(item["passed"] for item in assertions)
+
+
+def test_run_skips_evaluators_when_trace_status_is_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    error_trace = [
+        {
+            "trace_id": "err-task",
+            "event_type": "error",
+            "sequence_index": 0,
+            "timestamp": "2026-01-01T00:00:01Z",
+            "error": "upstream timeout",
+        }
+    ]
+    trace_file = _write_jsonl(tmp_path / "error.jsonl", error_trace)
+    suite_file = _write_json(tmp_path / "suite.json", _valid_suite())
+
+    exit_code = main(["run", str(trace_file), "--suite", str(suite_file)])
+    assert exit_code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["results"][0]["status"] == "error"
+    assert payload["results"][0]["assertions"] == []
+
+
 def test_compare_no_regression_returns_0(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

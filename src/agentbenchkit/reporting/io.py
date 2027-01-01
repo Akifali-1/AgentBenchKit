@@ -266,5 +266,7 @@ def load_report_json(path: Path | str) -> EvalReport:
         raise ValueError(
             f"invalid JSON in {file_path}: {exc.msg} (line {exc.lineno}, column {exc.colno})"
         ) from exc
+    except RecursionError as exc:
+        raise ValueError(f"invalid JSON in {file_path}: nesting depth limit exceeded") from exc
 
     return report_from_dict(payload)
