@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Design Discussions
+    url: https://github.com/hmmmmubashir/AgentBenchKit/discussions
+    about: Ask questions or discuss ideas before opening a feature request.
+  - name: Security Vulnerability Report
+    url: https://github.com/hmmmmubashir/AgentBenchKit/blob/main/SECURITY.md
+    about: Do not report security vulnerabilities publicly. Follow SECURITY.md.

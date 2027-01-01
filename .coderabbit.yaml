@@ -1,0 +1,38 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+early_access: false
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!**/*.lock"
+    - "!**/dist/**"
+    - "!**/build/**"
+  path_instructions:
+    - path: "src/**/*.py"
+      instructions: >
+        Prioritize correctness, edge cases, deterministic behavior, security
+        (including secret redaction and safe subprocess/IO handling), public API
+        compatibility, and clear type annotations. Skip pure formatting or import
+        ordering comments already enforced by Ruff.
+    - path: "tests/**/*.py"
+      instructions: >
+        Check that tests are deterministic, offline (no live network or LLM API
+        calls without @pytest.mark.live), and actually fail without the fix or
+        feature under test.
+    - path: ".github/workflows/**/*.yml"
+      instructions: >
+        Verify least-privilege permissions, SHA-pinned third-party actions, and
+        that fork pull requests cannot access secrets or use unsafe
+        pull_request_target triggers.
+
+chat:
+  auto_reply: true
