@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from datetime import UTC, datetime
 from typing import Protocol, TypeAlias, cast, runtime_checkable
 
@@ -41,6 +41,14 @@ def _validate_timeout(value: float | None, field_name: str) -> float | None:
     if result <= 0.0:
         raise ValueError(f"{field_name} must be positive, got {value}")
     return result
+
+
+def _validate_max_workers(value: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"max_workers must be an int, got {type(value).__name__}")
+    if value < 1:
+        raise ValueError(f"max_workers must be >= 1, got {value}")
+    return value
 
 
 def _elapsed_ms(start: float) -> float:
@@ -80,7 +88,7 @@ class CallableAgentAdapter:
 
 
 class EvalRunner:
-    """Execute evaluation tasks sequentially against an adapter and evaluators."""
+    """Execute evaluation tasks against an adapter and evaluators."""
 
     def __init__(
         self,
@@ -282,9 +290,40 @@ class EvalRunner:
                     assertions.append(assertion_obj)
         return tuple(assertions)
 
-    def run_suite(self, tasks: Sequence[Task]) -> EvalReport:
-        """Execute ``tasks`` sequentially in order and return an ``EvalReport``."""
-        results = tuple(self.run_task(task) for task in tasks)
+    def run_suite(self, tasks: Sequence[Task], *, max_workers: int = 1) -> EvalReport:
+        """Execute ``tasks`` and return an ``EvalReport`` in input order.
+
+        When ``max_workers == 1`` (the default) or ``len(tasks) <= 1``, tasks
+        run sequentially on the caller thread with no thread pool overhead.
+        When ``max_workers > 1`` and ``len(tasks) > 1``, up to
+        ``min(max_workers, len(tasks))`` worker threads execute ``run_task``
+        concurrently while preserving the original ``tasks`` order in
+        ``EvalReport.results``.
+
+        ``run_task`` only reads immutable attributes on ``self``; callers using
+        ``max_workers > 1`` are responsible for thread safety of their adapter,
+        evaluators, and ``sleep_fn``.
+        """
+        validated_workers = _validate_max_workers(max_workers)
+        if validated_workers == 1 or len(tasks) <= 1:
+            results = tuple(self.run_task(task) for task in tasks)
+        else:
+            worker_count = min(validated_workers, len(tasks))
+            ordered: list[EvalResult | None] = [None] * len(tasks)
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                future_to_index = {
+                    executor.submit(self.run_task, task): idx for idx, task in enumerate(tasks)
+                }
+                for future in as_completed(future_to_index):
+                    ordered[future_to_index[future]] = future.result()
+
+            collected: list[EvalResult] = []
+            for idx, item in enumerate(ordered):
+                if item is None:  # pragma: no cover
+                    raise RuntimeError(f"missing evaluation result for task index {idx}")
+                collected.append(item)
+            results = tuple(collected)
+
         return EvalReport(
             created_at=self._clock(),
             suite_name=self._suite_name,
