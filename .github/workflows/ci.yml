@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  UV_PYTHON_DOWNLOADS: "never"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -29,14 +32,19 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install lint tooling
-        run: python -m pip install --upgrade pip && python -m pip install "ruff>=0.8.0"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install locked lint tooling
+        run: uv sync --frozen --extra dev --no-build --no-install-project
 
       - name: Ruff check
-        run: ruff check .
+        run: uv run --no-sync ruff check .
 
       - name: Ruff format check
-        run: ruff format --check .
+        run: uv run --no-sync ruff format --check .
 
   typecheck:
     name: typecheck
@@ -53,11 +61,16 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install package and mypy
-        run: python -m pip install --upgrade pip && python -m pip install -e . "mypy>=1.13.0" "pytest>=8.3.0"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install package and locked dev dependencies
+        run: uv sync --frozen --extra dev
 
       - name: Run mypy
-        run: mypy src tests
+        run: uv run --no-sync mypy src tests
 
   test:
     name: test (${{ matrix.python-version }})
@@ -78,11 +91,16 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install package and test dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e . "pytest>=8.3.0" "pytest-cov>=6.0.0"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install package and locked test dependencies
+        run: uv sync --frozen --extra dev --python "${{ matrix.python-version }}"
 
       - name: Run offline tests with coverage
-        run: pytest -m "not live" --cov=agentbenchkit --cov-report=term-missing --cov-report=xml
+        run: uv run --no-sync pytest -m "not live" --cov=agentbenchkit --cov-report=term-missing --cov-report=xml
 
       - name: Upload coverage artifact
         if: matrix.python-version == '3.12'
@@ -107,17 +125,22 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install build tools
-        run: python -m pip install --upgrade pip && python -m pip install "build>=1.2.2" "twine>=6.0.0"
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Install locked build tools
+        run: uv sync --frozen --extra dev --no-build --no-install-project
 
       - name: Build sdist and wheel
-        run: python -m build
+        run: uv run --no-sync python -m build
 
       - name: Check distribution metadata
-        run: twine check dist/*
+        run: uv run --no-sync twine check dist/*
 
       - name: Smoke-test wheel install
         run: |
           python -m venv /tmp/abk-smoke
-          /tmp/abk-smoke/bin/pip install dist/*.whl
+          /tmp/abk-smoke/bin/pip install --only-binary :all: --no-deps dist/*.whl
           /tmp/abk-smoke/bin/agentbenchkit --version
