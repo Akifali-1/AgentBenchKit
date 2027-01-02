@@ -19,6 +19,7 @@ __all__ = [
 
 _ERROR_EVENT_TYPES: Final[frozenset[str]] = frozenset({"error", "exception"})
 _ERROR_STATUS_VALUES: Final[frozenset[str]] = frozenset({"error", "exception"})
+_MISSING: Final[object] = object()
 
 _RESERVED_EVENT_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -99,7 +100,7 @@ def _optional_non_negative_float(value: object, field_name: str) -> float | None
         raise TraceImportError(f"{field_name} must be finite, got {value!r}")
     if result < 0.0:
         raise TraceImportError(f"{field_name} must be non-negative, got {value}")
-    return result
+    return result + 0.0
 
 
 def _copy_str_mapping(value: object, field_name: str) -> dict[str, Any]:
@@ -125,12 +126,17 @@ def _extract_tool_arguments(
     return {}
 
 
-def _extract_tool_result(record: Mapping[str, Any]) -> Any:
+def _extract_tool_result_or_missing(record: Mapping[str, Any]) -> Any:
     if "tool_result" in record:
         return record["tool_result"]
     if "result" in record:
         return record["result"]
-    return None
+    return _MISSING
+
+
+def _extract_tool_result(record: Mapping[str, Any]) -> Any:
+    result = _extract_tool_result_or_missing(record)
+    return None if result is _MISSING else result
 
 
 def _build_tool_call(
@@ -158,8 +164,8 @@ def _build_tool_call(
             or ("arguments" in record and record["arguments"] is not None)
         ):
             arguments = _extract_tool_arguments(record)
-        result = _extract_tool_result(tc_map)
-        if result is None:
+        result = _extract_tool_result_or_missing(tc_map)
+        if result is _MISSING:
             result = _extract_tool_result(record)
         tc_error = _optional_str(tc_map.get("error"), "tool_call.error")
         if tc_error is None:
@@ -241,8 +247,15 @@ def event_from_mapping(
         call_index=call_index,
     )
 
+    has_non_empty_error = error is not None and bool(error.strip())
+    has_tc_error = (
+        tool_call is not None and tool_call.error is not None and bool(tool_call.error.strip())
+    )
+    raw_attr_error = attributes.get("error")
+    has_attr_error = isinstance(raw_attr_error, str) and bool(raw_attr_error.strip())
+
     if status is not None:
-        attributes.setdefault("status", status)
+        attributes["status"] = status
     if tool_call is None:
         if record.get("tool_name") is not None:
             tool_name = _require_non_empty_str(record["tool_name"], "tool_name")
@@ -261,12 +274,14 @@ def event_from_mapping(
             attributes.setdefault("tool_result", record["tool_result"])
         elif "result" in record:
             attributes.setdefault("result", record["result"])
-        if error is not None:
-            attributes.setdefault("error", error)
+        if error is not None and (has_non_empty_error or not has_attr_error):
+            attributes["error"] = error
         if duration_ms is not None:
             attributes.setdefault("duration_ms", duration_ms)
         if call_index is not None:
             attributes.setdefault("call_index", call_index)
+    elif has_non_empty_error and not has_tc_error:
+        attributes["error"] = error
 
     for key, value in record.items():
         if key not in _RESERVED_EVENT_KEYS:
@@ -296,19 +311,19 @@ def _extract_event_error(event: TrajectoryEvent) -> tuple[bool, str | None]:
     if isinstance(raw_status, str) and raw_status.strip().lower() in _ERROR_STATUS_VALUES:
         has_error = True
 
-    raw_error = event.attributes.get("error")
-    if isinstance(raw_error, str) and raw_error.strip():
-        has_error = True
-        error_message = raw_error
-
     if (
         event.tool_call is not None
         and event.tool_call.error is not None
         and event.tool_call.error.strip()
     ):
         has_error = True
+        error_message = event.tool_call.error
+
+    raw_error = event.attributes.get("error")
+    if isinstance(raw_error, str) and raw_error.strip():
+        has_error = True
         if error_message is None:
-            error_message = event.tool_call.error
+            error_message = raw_error
 
     return has_error, error_message
 
@@ -436,6 +451,11 @@ def load_trace_jsonl(
             except json.JSONDecodeError as exc:
                 raise TraceImportError(
                     f"Invalid JSON: {exc.msg}",
+                    line_number=line_number,
+                ) from exc
+            except RecursionError as exc:
+                raise TraceImportError(
+                    "Invalid JSON: nesting depth exceeded recursion limit",
                     line_number=line_number,
                 ) from exc
             if not isinstance(parsed, Mapping):
