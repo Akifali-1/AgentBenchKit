@@ -7,7 +7,7 @@ from types import ModuleType
 import agentbenchkit
 from agentbenchkit import EvalRunner, Task, contracts, evaluators, reporting, runners
 from agentbenchkit.evaluators import outputs, policies, tools
-from agentbenchkit.reporting import compare, formatters, junit, metrics, redaction
+from agentbenchkit.reporting import compare, formatters, io, junit, metrics, redaction
 
 
 def _collect_submodule_exports(submodules: tuple[ModuleType, ...]) -> dict[str, object]:
@@ -58,7 +58,7 @@ def test_evaluators_public_api_matches_submodules() -> None:
 
 
 def test_reporting_public_api_matches_submodules() -> None:
-    expected = _collect_submodule_exports((redaction, formatters, compare, metrics, junit))
+    expected = _collect_submodule_exports((redaction, formatters, io, compare, metrics, junit))
 
     assert len(reporting.__all__) == len(set(reporting.__all__))
     assert set(reporting.__all__) == set(expected)

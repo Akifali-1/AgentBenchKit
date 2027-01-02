@@ -6,7 +6,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
 
 from agentbenchkit.contracts.models import (
     SCHEMA_VERSION,
@@ -22,6 +22,10 @@ __all__ = [
 ]
 
 _VALID_STATUSES = frozenset({"completed", "failed", "timeout", "error"})
+
+
+def _reject_json_constant(value: str) -> NoReturn:
+    raise ValueError(f"non-standard JSON constant {value!r} is not allowed")
 
 
 def _require_str_mapping(value: object, field_path: str) -> Mapping[str, Any]:
@@ -261,12 +265,14 @@ def load_report_json(path: Path | str) -> EvalReport:
         raise ValueError(f"failed to decode UTF-8 in {file_path}: {exc.reason}") from exc
 
     try:
-        payload: Any = json.loads(raw_text)
+        payload: Any = json.loads(raw_text, parse_constant=_reject_json_constant)
     except json.JSONDecodeError as exc:
         raise ValueError(
             f"invalid JSON in {file_path}: {exc.msg} (line {exc.lineno}, column {exc.colno})"
         ) from exc
     except RecursionError as exc:
         raise ValueError(f"invalid JSON in {file_path}: nesting depth limit exceeded") from exc
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON in {file_path}: {exc}") from exc
 
     return report_from_dict(payload)
