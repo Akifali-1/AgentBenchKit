@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Offline latency, token accounting, and cost estimation metrics (`summarize_latency`, `summarize_tokens`, `estimate_cost`, `LatencySummary`, `TokenSummary`, `ModelPricing`, `CostEstimate`) in `agentbenchkit.reporting.metrics` (`#26`).
 - JUnit XML report formatter (`format_report_junit_xml`) and GitHub Actions step summary helper (`write_github_step_summary`) with default secret redaction and illegal XML 1.0 character stripping in `agentbenchkit.reporting.junit` (`#27`).
 - Standard-library JSON evaluation suite config loader and schema validator (`load_suite_json`, `parse_suite_mapping`, `SuiteConfig`, `AssertionSpec`, `SuiteConfigError`, `SUPPORTED_ASSERTION_TYPES`) in `agentbenchkit.config` (`#28`).
+- Content-addressed, JSON-only offline evaluation cache (`CACHE_SCHEMA_VERSION`, `JsonEvalCache`, `build_cache_key`) with atomic writes, optional TTL expiration, and default secret redaction in `agentbenchkit.cache` (`#29`).
+- Configurable retry and exponential backoff policies (`RetryPolicy`, `compute_backoff_delay`, `RETRYABLE_DEFAULT_STATUSES`, `should_retry_status`) in `agentbenchkit.runners.retry` (with `RetryPolicy` and `compute_backoff_delay` re-exported from `agentbenchkit.runners`) and `EvalRunner.run_task_with_attempts` (`#30`).
+- Bounded concurrent task execution via `EvalRunner.run_suite(..., max_workers=...)` preserving input task order (`#31`).
+- Public API re-exports across top-level `agentbenchkit`, `agentbenchkit.evaluators`, and `agentbenchkit.reporting` with parity unit tests (`#32`).
+- Offline CLI subcommands (`validate`, `run`, `compare`) with CI-friendly exit codes (`0`/`1`/`2`) in `agentbenchkit.cli`, plus canonical report JSON loader (`load_report_json`, `report_from_dict`) in `agentbenchkit.reporting.io` (`#34`).
+
+### Changed
+
+- Updated `README.md`, `CHANGELOG.md`, `docs/architecture.md`, and `docs/roadmap.md` to reflect repository state on `main` (`#33`).
 
 ### Fixed
 
