@@ -37,7 +37,8 @@ from agentbenchkit.evaluators.tools import tool_called, tool_order
 from agentbenchkit.reporting.compare import compare_reports, format_diff_markdown
 from agentbenchkit.reporting.formatters import format_report_json, format_report_markdown
 from agentbenchkit.reporting.io import load_report_json
-from agentbenchkit.reporting.junit import format_report_junit_xml
+from agentbenchkit.reporting.junit import format_report_junit_xml, write_github_step_summary
+from agentbenchkit.reporting.redaction import redact_secrets
 
 Evaluator = Callable[[AgentRun], AssertionResult]
 
@@ -125,6 +126,60 @@ def _resolve_created_at(run: AgentRun) -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _parse_iso_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed
+
+
+def _resolve_report_created_at(runs: Sequence[AgentRun]) -> str:
+    if len(runs) == 1:
+        return _resolve_created_at(runs[0])
+    timestamps = [
+        event.timestamp for run in runs for event in run.trajectory if event.timestamp is not None
+    ]
+    if timestamps:
+        try:
+            return max(timestamps, key=_parse_iso_timestamp)
+        except ValueError:
+            return max(timestamps)
+    return datetime.now(UTC).isoformat()
+
+
+def _load_traces(trace_path: Path) -> tuple[list[AgentRun], dict[str, object], str]:
+    if trace_path.is_dir():
+        trace_files = sorted(
+            (path for path in trace_path.glob("*.jsonl") if path.is_file()),
+            key=lambda path: path.name,
+        )
+        if not trace_files:
+            raise ValueError(f"no .jsonl trace files found in directory: {trace_path}")
+
+        seen_task_ids: dict[str, Path] = {}
+        runs: list[AgentRun] = []
+        for path in trace_files:
+            run = load_trace_jsonl(path)
+            previous = seen_task_ids.get(run.task_id)
+            if previous is not None:
+                raise ValueError(
+                    f"duplicate task_id {run.task_id!r} across traces: "
+                    f"{previous.name} and {path.name}"
+                )
+            seen_task_ids[run.task_id] = path
+            runs.append(run)
+
+        metadata: dict[str, object] = {
+            "source_trace_dir": str(trace_path),
+            "source_traces": [str(path) for path in trace_files],
+        }
+        default_suite_name = trace_path.name or trace_path.resolve().name
+        return runs, metadata, default_suite_name
+
+    run = load_trace_jsonl(trace_path)
+    return [run], {"source_trace": str(trace_path)}, trace_path.stem
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     target = Path(args.path)
     kind: str = args.kind
@@ -132,6 +187,8 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         resolved_kind = _detect_kind(target) if kind == "auto" else kind
         if resolved_kind == "suite":
             suite = load_suite_json(target)
+            for index, spec in enumerate(suite.assertions):
+                _build_evaluator(spec, index)
             sys.stdout.write(
                 f"Valid suite '{suite.suite_name}' (schema {suite.schema_version}): "
                 f"{len(suite.tasks)} task(s), {len(suite.assertions)} assertion(s)\n"
@@ -157,35 +214,40 @@ def _cmd_run(args: argparse.Namespace) -> int:
     redact = not args.no_redact
 
     try:
-        run = load_trace_jsonl(trace_path)
-        assertion_results: tuple[AssertionResult, ...] = ()
-        metadata: dict[str, object] = {"source_trace": str(trace_path)}
+        runs, metadata, default_suite_name = _load_traces(trace_path)
+        evaluators: list[Evaluator] = []
         if suite_path is not None:
             suite = load_suite_json(suite_path)
             evaluators = [
                 _build_evaluator(spec, index) for index, spec in enumerate(suite.assertions)
             ]
-            if run.status == "completed":
-                assertion_results = tuple(evaluator(run) for evaluator in evaluators)
             suite_name = suite.suite_name
             metadata["source_suite"] = str(suite_path)
         else:
-            suite_name = trace_path.stem
+            suite_name = default_suite_name
 
-        eval_result = EvalResult(
-            task_id=run.task_id,
-            status=run.status,
-            assertions=assertion_results,
-            duration_ms=run.latency_ms,
-            error=run.error,
-            output=run.output,
-            prompt_tokens=run.prompt_tokens,
-            completion_tokens=run.completion_tokens,
-        )
+        eval_results: list[EvalResult] = []
+        for run in runs:
+            assertion_results: tuple[AssertionResult, ...] = ()
+            if evaluators and run.status == "completed":
+                assertion_results = tuple(evaluator(run) for evaluator in evaluators)
+            eval_results.append(
+                EvalResult(
+                    task_id=run.task_id,
+                    status=run.status,
+                    assertions=assertion_results,
+                    duration_ms=run.latency_ms,
+                    error=run.error,
+                    output=run.output,
+                    prompt_tokens=run.prompt_tokens,
+                    completion_tokens=run.completion_tokens,
+                )
+            )
+
         report = EvalReport(
-            created_at=_resolve_created_at(run),
+            created_at=_resolve_report_created_at(runs),
             suite_name=suite_name,
-            results=(eval_result,),
+            results=tuple(eval_results),
             metadata=metadata,
         )
 
@@ -198,6 +260,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
             rendered = format_report_junit_xml(report, redact=redact)
         else:
             raise ValueError(f"unsupported output format: {output_format!r}")
+
+        if args.github_step_summary:
+            summary_markdown = (
+                rendered
+                if output_format == "markdown"
+                else format_report_markdown(report, redact=redact)
+            )
+            write_github_step_summary(summary_markdown)
 
         _write_output(rendered, output_path)
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -232,6 +302,10 @@ def _cmd_compare(args: argparse.Namespace) -> int:
             rendered = format_diff_markdown(diff)
         else:
             raise ValueError(f"unsupported output format: {output_format!r}")
+
+        if args.github_step_summary:
+            raw_summary = rendered if output_format == "markdown" else format_diff_markdown(diff)
+            write_github_step_summary(str(redact_secrets(raw_summary)))
 
         _write_output(rendered, output_path)
     except (OSError, TypeError, ValueError) as exc:
@@ -278,15 +352,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_parser = subparsers.add_parser(
         "run",
-        help="Evaluate a recorded offline trace against optional suite assertions.",
+        help="Evaluate recorded offline trace(s) against optional suite assertions.",
         description=(
-            "Load a recorded JSONL trace offline, optionally run deterministic assertions "
-            "from a suite JSON file, and emit an evaluation report."
+            "Load a recorded JSONL trace file or a directory of JSONL traces offline, "
+            "optionally run deterministic assertions from a suite JSON file, and emit "
+            "an evaluation report."
         ),
         epilog=_EXIT_CODE_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    run_parser.add_argument("trace_path", help="Path to a recorded JSONL trace file.")
+    run_parser.add_argument(
+        "trace_path",
+        help="Path to a recorded JSONL trace file or a directory containing .jsonl files.",
+    )
     run_parser.add_argument(
         "--suite",
         default=None,
@@ -307,6 +385,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-redact",
         action="store_true",
         help="Disable default secret redaction in rendered report output.",
+    )
+    run_parser.add_argument(
+        "--github-step-summary",
+        action="store_true",
+        help="Append a Markdown report summary to the file at GITHUB_STEP_SUMMARY.",
     )
     run_parser.set_defaults(func=_cmd_run)
 
@@ -350,6 +433,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         default=None,
         help="Optional file path to write the rendered diff (default: stdout).",
+    )
+    compare_parser.add_argument(
+        "--github-step-summary",
+        action="store_true",
+        help="Append a redacted Markdown diff summary to the file at GITHUB_STEP_SUMMARY.",
     )
     compare_parser.set_defaults(func=_cmd_compare)
 
