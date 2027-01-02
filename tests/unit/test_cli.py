@@ -516,3 +516,322 @@ def test_report_io_round_trip_and_validation(tmp_path: Path) -> None:
                 "results": [{"task_id": "t1", "status": "unknown"}],
             }
         )
+
+
+def _passing_trace_for(task_id: str, timestamp: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "trace_id": task_id,
+            "event_type": "policy_check",
+            "sequence_index": 0,
+            "timestamp": timestamp,
+            "attributes": {"approval_status": "approved"},
+        },
+        {
+            "trace_id": task_id,
+            "event_type": "tool_call",
+            "sequence_index": 1,
+            "timestamp": timestamp,
+            "tool_name": "create_reservation",
+            "arguments": {"party_size": 2},
+            "result": {"ok": True},
+        },
+    ]
+
+
+def _pending_trace_for(task_id: str, timestamp: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "trace_id": task_id,
+            "event_type": "policy_check",
+            "sequence_index": 0,
+            "timestamp": timestamp,
+            "attributes": {"approval_status": "pending"},
+        },
+        {
+            "trace_id": task_id,
+            "event_type": "tool_call",
+            "sequence_index": 1,
+            "timestamp": timestamp,
+            "tool_name": "create_reservation",
+            "arguments": {"party_size": 2},
+            "result": {"ok": True},
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "assertion",
+    [
+        {"type": "tool_called", "params": {"unexpected_param": "nope"}},
+        {"type": "matches_regex", "params": {"pattern": "[unclosed"}},
+        {"type": "exact_match", "params": {}},
+    ],
+)
+def test_validate_bad_assertion_params_returns_2(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    assertion: dict[str, Any],
+) -> None:
+    suite_file = _write_json(tmp_path / "bad_suite.json", _valid_suite(assertions=[assertion]))
+    exit_code = main(["validate", str(suite_file)])
+    assert exit_code == 2
+    assert "assertions[0]" in capsys.readouterr().err
+
+
+def test_run_directory_passing_sorted_and_non_recursive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    traces_dir = tmp_path / "traces"
+    traces_dir.mkdir()
+    _write_jsonl(
+        traces_dir / "02_second.jsonl", _passing_trace_for("task-b", "2026-01-01T00:00:05Z")
+    )
+    _write_jsonl(
+        traces_dir / "01_first.jsonl", _passing_trace_for("task-a", "2026-01-01T00:00:03Z")
+    )
+    nested = traces_dir / "nested"
+    nested.mkdir()
+    _write_jsonl(
+        nested / "ignored.jsonl", _pending_trace_for("task-ignored", "2026-01-01T00:00:09Z")
+    )
+
+    suite_file = _write_json(tmp_path / "suite.json", _valid_suite())
+    exit_code = main(["run", str(traces_dir), "--suite", str(suite_file)])
+    assert exit_code == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["suite_name"] == "reservation-safety"
+    assert payload["created_at"] == "2026-01-01T00:00:05Z"
+    assert payload["summary"]["total"] == 2
+    assert payload["summary"]["passed"] == 2
+    assert payload["summary"]["failed"] == 0
+    assert [item["task_id"] for item in payload["results"]] == ["task-a", "task-b"]
+    assert payload["metadata"]["source_trace_dir"] == str(traces_dir)
+    assert len(payload["metadata"]["source_traces"]) == 2
+
+
+def test_run_directory_with_failing_trace_returns_1(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    traces_dir = tmp_path / "traces"
+    traces_dir.mkdir()
+    _write_jsonl(traces_dir / "a.jsonl", _passing_trace_for("task-pass", "2026-01-01T00:00:01Z"))
+    _write_jsonl(traces_dir / "b.jsonl", _pending_trace_for("task-fail", "2026-01-01T00:00:02Z"))
+
+    suite_file = _write_json(tmp_path / "suite.json", _valid_suite())
+    exit_code = main(["run", str(traces_dir), "--suite", str(suite_file)])
+    assert exit_code == 1
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["summary"]["total"] == 2
+    assert payload["summary"]["passed"] == 1
+    assert payload["summary"]["failed"] == 1
+    by_id = {item["task_id"]: item["passed"] for item in payload["results"]}
+    assert by_id == {"task-pass": True, "task-fail": False}
+
+
+def test_run_empty_directory_returns_2(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    empty_dir = tmp_path / "empty_traces"
+    empty_dir.mkdir()
+    nested = empty_dir / "sub"
+    nested.mkdir()
+    _write_jsonl(nested / "nested.jsonl", _passing_trace())
+
+    exit_code = main(["run", str(empty_dir)])
+    assert exit_code == 2
+    assert "no .jsonl" in capsys.readouterr().err
+
+
+def test_run_directory_duplicate_task_id_returns_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    traces_dir = tmp_path / "dup_traces"
+    traces_dir.mkdir()
+    _write_jsonl(traces_dir / "a.jsonl", _passing_trace_for("same-task", "2026-01-01T00:00:01Z"))
+    _write_jsonl(traces_dir / "b.jsonl", _passing_trace_for("same-task", "2026-01-01T00:00:02Z"))
+
+    exit_code = main(["run", str(traces_dir)])
+    assert exit_code == 2
+    err = capsys.readouterr().err
+    assert "duplicate task_id" in err
+    assert "same-task" in err
+
+
+def test_run_github_step_summary_appends_and_respects_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_secret = _synthetic_bearer_token()
+    trace = [
+        {
+            "trace_id": "secret-task",
+            "event_type": "error",
+            "sequence_index": 0,
+            "timestamp": "2026-01-01T00:00:01Z",
+            "error": f"Authorization: Bearer {fake_secret}",
+        }
+    ]
+    trace_file = _write_jsonl(tmp_path / "secret.jsonl", trace)
+    summary_file = tmp_path / "step_summary.md"
+    summary_file.write_text("# Existing\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    redacted_exit = main(["run", str(trace_file), "--format", "json", "--github-step-summary"])
+    assert redacted_exit == 1
+    assert fake_secret not in capsys.readouterr().out
+    after_redacted = summary_file.read_text(encoding="utf-8")
+    assert after_redacted.startswith("# Existing\n")
+    assert fake_secret not in after_redacted
+    assert "[REDACTED]" in after_redacted
+
+    raw_exit = main(
+        ["run", str(trace_file), "--format", "json", "--no-redact", "--github-step-summary"]
+    )
+    assert raw_exit == 1
+    _ = capsys.readouterr()
+    after_raw = summary_file.read_text(encoding="utf-8")
+    assert fake_secret in after_raw
+
+
+@pytest.mark.parametrize("env_value", [None, "   "])
+def test_run_github_step_summary_unset_or_blank_returns_2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env_value: str | None,
+) -> None:
+    trace_file = _write_jsonl(tmp_path / "pass.jsonl", _passing_trace())
+    if env_value is None:
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", env_value)
+
+    exit_code = main(["run", str(trace_file), "--github-step-summary"])
+    assert exit_code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "GITHUB_STEP_SUMMARY" in captured.err
+
+
+def test_compare_github_step_summary_appends_redacted_markdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_secret = _synthetic_bearer_token()
+    secret_task_id = f"task Bearer {fake_secret}"
+    baseline = _make_report(
+        [
+            EvalResult(
+                task_id=secret_task_id,
+                status="completed",
+                assertions=(AssertionResult(name="ok", passed=True),),
+            )
+        ]
+    )
+    candidate = _make_report(
+        [
+            EvalResult(
+                task_id=secret_task_id,
+                status="completed",
+                assertions=(AssertionResult(name="ok", passed=False),),
+            )
+        ]
+    )
+    base_file = _write_json(tmp_path / "base.json", baseline.to_dict())
+    cand_file = _write_json(tmp_path / "cand.json", candidate.to_dict())
+    summary_file = tmp_path / "compare_summary.md"
+    summary_file.write_text("# Prior\n", encoding="utf-8")
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    exit_code = main(["compare", str(base_file), str(cand_file), "--github-step-summary"])
+    assert exit_code == 1
+    assert json.loads(capsys.readouterr().out)["has_regression"] is True
+
+    summary_text = summary_file.read_text(encoding="utf-8")
+    assert summary_text.startswith("# Prior\n")
+    assert "## Report Comparison" in summary_text
+    assert "REGRESSION" in summary_text
+    assert "Avg Token Change" in summary_text
+    assert fake_secret not in summary_text
+    assert "[REDACTED]" in summary_text
+
+
+@pytest.mark.parametrize("env_value", [None, ""])
+def test_compare_github_step_summary_unset_or_blank_returns_2(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env_value: str | None,
+) -> None:
+    report = _make_report(
+        [EvalResult(task_id="t1", status="completed", assertions=(AssertionResult("ok", True),))]
+    )
+    base_file = _write_json(tmp_path / "base.json", report.to_dict())
+    cand_file = _write_json(tmp_path / "cand.json", report.to_dict())
+    if env_value is None:
+        monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_STEP_SUMMARY", env_value)
+
+    exit_code = main(["compare", str(base_file), str(cand_file), "--github-step-summary"])
+    assert exit_code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "GITHUB_STEP_SUMMARY" in captured.err
+
+
+def test_run_directory_resolves_latest_timestamp_across_offsets_and_fractions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    traces_dir = tmp_path / "tz_traces"
+    traces_dir.mkdir()
+    # 2026-01-01T02:00:04+02:00 == 00:00:04Z (lexicographically greater than 00:00:05Z)
+    _write_jsonl(
+        traces_dir / "01_offset.jsonl",
+        _passing_trace_for("task-offset", "2026-01-01T02:00:04+02:00"),
+    )
+    # 2026-01-01T00:00:05.500Z > 2026-01-01T00:00:05Z ('.' < 'Z' lexicographically)
+    _write_jsonl(
+        traces_dir / "02_fraction.jsonl",
+        _passing_trace_for("task-fraction", "2026-01-01T00:00:05.500Z"),
+    )
+    _write_jsonl(
+        traces_dir / "03_whole.jsonl",
+        _passing_trace_for("task-whole", "2026-01-01T00:00:05Z"),
+    )
+
+    exit_code = main(["run", str(traces_dir)])
+    assert exit_code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["created_at"] == "2026-01-01T00:00:05.500Z"
+
+
+def test_run_markdown_format_with_github_step_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    trace_file = _write_jsonl(tmp_path / "pass.jsonl", _passing_trace())
+    suite_file = _write_json(tmp_path / "suite.json", _valid_suite())
+    summary_file = tmp_path / "md_summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+
+    exit_code = main(
+        [
+            "run",
+            str(trace_file),
+            "--suite",
+            str(suite_file),
+            "--format",
+            "markdown",
+            "--github-step-summary",
+        ]
+    )
+    assert exit_code == 0
+    stdout_md = capsys.readouterr().out
+    assert "# reservation-safety" in stdout_md
+    assert "| PASS |" in stdout_md
+    assert summary_file.read_text(encoding="utf-8") == stdout_md
