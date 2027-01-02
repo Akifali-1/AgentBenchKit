@@ -94,7 +94,7 @@ def test_load_report_json_malformed_json_raises_value_error(tmp_path: Path) -> N
 
 def test_load_report_json_deep_nesting_raises_value_error(tmp_path: Path) -> None:
     path = tmp_path / "deep.json"
-    path.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    path.write_text('{"a":' * 10000 + "1" + "}" * 10000, encoding="utf-8")
     with pytest.raises(ValueError, match="nesting depth limit exceeded"):
         load_report_json(path)
 
