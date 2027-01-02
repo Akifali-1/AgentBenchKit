@@ -11,6 +11,10 @@ from agentbenchkit.reporting.formatters import (
     format_report_json,
     format_report_markdown,
 )
+from agentbenchkit.reporting.io import (
+    load_report_json,
+    report_from_dict,
+)
 from agentbenchkit.reporting.junit import (
     format_report_junit_xml,
     write_github_step_summary,
@@ -46,7 +50,9 @@ __all__ = [
     "format_report_junit_xml",
     "format_report_markdown",
     "is_sensitive_key",
+    "load_report_json",
     "redact_secrets",
+    "report_from_dict",
     "summarize_latency",
     "summarize_tokens",
     "write_github_step_summary",
