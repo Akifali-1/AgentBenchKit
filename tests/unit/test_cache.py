@@ -357,3 +357,118 @@ def test_entry_stored_as_valid_utf8_json_not_pickle(tmp_path: Path) -> None:
     assert parsed["result"]["output"] == "café ✓"
     assert isinstance(parsed["stored_at"], float)
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_build_cache_key_normalizes_negative_zero_and_preserves_scalar_types() -> None:
+    task = _sample_task()
+
+    key_pos_zero = build_cache_key(
+        task,
+        adapter_version="v1",
+        evaluator_config={"threshold": 0.0, "nested": [0.0]},
+    )
+    key_neg_zero = build_cache_key(
+        task,
+        adapter_version="v1",
+        evaluator_config={"threshold": -0.0, "nested": [-0.0]},
+    )
+    assert key_pos_zero == key_neg_zero
+
+    key_int_zero = build_cache_key(
+        task,
+        adapter_version="v1",
+        evaluator_config={"threshold": 0, "nested": [0]},
+    )
+    key_bool_false = build_cache_key(
+        task,
+        adapter_version="v1",
+        evaluator_config={"threshold": False, "nested": [False]},
+    )
+    assert len({key_pos_zero, key_int_zero, key_bool_false}) == 3
+
+    key_int_one = build_cache_key(task, adapter_version="v1", evaluator_config={"v": 1})
+    key_float_one = build_cache_key(task, adapter_version="v1", evaluator_config={"v": 1.0})
+    key_bool_true = build_cache_key(task, adapter_version="v1", evaluator_config={"v": True})
+    assert len({key_int_one, key_float_one, key_bool_true}) == 3
+
+
+def test_cache_ttl_fails_closed_for_future_stored_at(tmp_path: Path) -> None:
+    now = [1000.0]
+    cache = JsonEvalCache(tmp_path, ttl_seconds=30.0, clock=lambda: now[0])
+    key = build_cache_key(_sample_task(), adapter_version="v1")
+    result = _sample_result()
+
+    cache.set(key, result)
+    assert cache.get(key) == result
+
+    now[0] = 999.999
+    assert cache.get(key) is None
+
+    now[0] = 1000.0
+    assert cache.get(key) == result
+
+    entry = tmp_path / f"{key}.json"
+    payload = json.loads(entry.read_text(encoding="utf-8"))
+    payload["stored_at"] = 1005.0
+    entry.write_text(json.dumps(payload), encoding="utf-8")
+    assert cache.get(key) is None
+
+    no_ttl_cache = JsonEvalCache(tmp_path, ttl_seconds=None, clock=lambda: 1000.0)
+    assert no_ttl_cache.get(key) == result
+
+
+def test_deeply_nested_corrupt_json_returns_none(tmp_path: Path) -> None:
+    cache = JsonEvalCache(tmp_path)
+    key = build_cache_key(_sample_task(), adapter_version="v1")
+    entry = tmp_path / f"{key}.json"
+    entry.write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+
+    assert cache.get(key) is None
+
+
+def test_cache_get_rejects_non_regular_directory_entry(tmp_path: Path) -> None:
+    cache = JsonEvalCache(tmp_path)
+    key = build_cache_key(_sample_task(), adapter_version="v1")
+    (tmp_path / f"{key}.json").mkdir()
+
+    assert cache.get(key) is None
+
+
+def test_cache_get_rejects_symlink_entry(tmp_path: Path) -> None:
+    cache = JsonEvalCache(tmp_path / "cache")
+    key = build_cache_key(_sample_task(), adapter_version="v1")
+    result = _sample_result()
+
+    real_cache = JsonEvalCache(tmp_path / "other")
+    target = real_cache.set(key, result)
+
+    cache.cache_dir.mkdir(parents=True, exist_ok=True)
+    link_path = cache.cache_dir / f"{key}.json"
+    try:
+        link_path.symlink_to(target)
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"symlink creation unavailable: {exc}")
+
+    assert cache.get(key) is None
+
+
+def test_build_cache_key_normalizes_negative_zero_in_task_metadata() -> None:
+    task_pos = _sample_task(metadata={"x": 0.0, "nested": [0.0]})
+    task_neg = _sample_task(metadata={"x": -0.0, "nested": [-0.0]})
+    assert build_cache_key(task_pos, adapter_version="v1") == build_cache_key(
+        task_neg, adapter_version="v1"
+    )
+
+
+@pytest.mark.parametrize("raw_stored_at", ["1" + "0" * 400, "-1" + "0" * 400])
+def test_overflow_stored_at_integer_returns_none(tmp_path: Path, raw_stored_at: str) -> None:
+    cache = JsonEvalCache(tmp_path)
+    key = build_cache_key(_sample_task(), adapter_version="v1")
+    entry = tmp_path / f"{key}.json"
+    entry.write_text(
+        f'{{"schema_version":"{CACHE_SCHEMA_VERSION}","stored_at":{raw_stored_at},'
+        f'"result":{{"task_id":"t1","status":"completed"}}}}',
+        encoding="utf-8",
+    )
+
+    assert cache.get(key) is None
