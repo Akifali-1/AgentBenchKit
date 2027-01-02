@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -322,3 +323,208 @@ def test_load_trace_records_rejects_empty_and_non_mapping() -> None:
 
     with pytest.raises(TraceImportError, match="mapping"):
         load_trace_records(["not-a-mapping"], task_id="bad")  # type: ignore[list-item]
+
+
+def test_load_trace_jsonl_deeply_nested_json_raises_trace_import_error(
+    tmp_path: Path,
+) -> None:
+    depth = 10000
+    deeply_nested = '{"a":' * depth + "1" + "}" * depth
+    trace_file = _write_jsonl(
+        tmp_path / "deeply_nested.jsonl",
+        [
+            {"event_type": "start"},
+            deeply_nested,
+        ],
+    )
+
+    with pytest.raises(TraceImportError, match=r"Line 2.*nesting.*recursion") as exc_info:
+        load_trace_jsonl(trace_file)
+    assert exc_info.value.line_number == 2
+
+
+def test_top_level_status_and_error_override_attributes() -> None:
+    run = load_trace_records(
+        [
+            {
+                "event_type": "llm_call",
+                "sequence_index": 0,
+                "status": "error",
+                "attributes": {"status": "ok"},
+            },
+            {
+                "event_type": "span",
+                "sequence_index": 1,
+                "error": "boom",
+                "attributes": {"error": ""},
+            },
+            {
+                "event_type": "tool_call",
+                "sequence_index": 2,
+                "tool_call": {"name": "noop", "error": ""},
+                "error": "outer boom",
+                "attributes": {"error": ""},
+            },
+        ],
+        task_id="task-precedence",
+    )
+
+    assert run.trajectory[0].attributes["status"] == "error"
+    assert run.trajectory[1].attributes["error"] == "boom"
+    assert run.trajectory[2].attributes["error"] == "outer boom"
+    assert run.status == "error"
+    assert run.error == "boom"
+
+    status_only_run = load_trace_records(
+        [
+            {
+                "event_type": "llm_call",
+                "sequence_index": 0,
+                "status": "error",
+                "attributes": {"status": "ok"},
+            },
+        ],
+        task_id="task-status-precedence",
+    )
+    assert status_only_run.status == "error"
+    assert status_only_run.trajectory[0].attributes["status"] == "error"
+
+    outer_error_with_tool_call = load_trace_records(
+        [
+            {
+                "event_type": "tool_call",
+                "sequence_index": 0,
+                "tool_call": {"name": "noop", "error": ""},
+                "error": "outer boom",
+                "attributes": {"error": ""},
+            },
+        ],
+        task_id="task-tool-attr-error-precedence",
+    )
+    assert outer_error_with_tool_call.status == "error"
+    assert outer_error_with_tool_call.error == "outer boom"
+    assert outer_error_with_tool_call.trajectory[0].attributes["error"] == "outer boom"
+
+    # (a) tool_call with blank error + non-empty top-level error without attributes["error"].
+    outer_error_without_attr = load_trace_records(
+        [
+            {
+                "event_type": "tool_call",
+                "sequence_index": 0,
+                "tool_call": {"name": "noop", "error": ""},
+                "error": "outer boom",
+            },
+        ],
+        task_id="task-tool-no-attr-error",
+    )
+    assert outer_error_without_attr.status == "error"
+    assert outer_error_without_attr.error == "outer boom"
+    assert outer_error_without_attr.trajectory[0].attributes["error"] == "outer boom"
+
+    # (b) blank top-level error does not erase non-empty attributes["error"].
+    blank_top_error = load_trace_records(
+        [
+            {
+                "event_type": "span",
+                "sequence_index": 0,
+                "error": "",
+                "attributes": {"error": "attr boom"},
+            },
+        ],
+        task_id="task-blank-top-error",
+    )
+    assert blank_top_error.status == "error"
+    assert blank_top_error.error == "attr boom"
+    assert blank_top_error.trajectory[0].attributes["error"] == "attr boom"
+
+    # (c) non-empty tool_call.error takes precedence over top-level and attributes error.
+    tc_error_precedence = load_trace_records(
+        [
+            {
+                "event_type": "tool_call",
+                "sequence_index": 0,
+                "tool_call": {"name": "noop", "error": "tc boom"},
+                "error": "outer boom",
+                "attributes": {"error": "attr boom"},
+            },
+        ],
+        task_id="task-tc-error-precedence",
+    )
+    assert tc_error_precedence.status == "error"
+    assert tc_error_precedence.error == "tc boom"
+    assert tc_error_precedence.tool_calls[0].error == "tc boom"
+    assert tc_error_precedence.trajectory[0].attributes["error"] == "attr boom"
+
+    # (d) non-error top-level status overrides attributes["status"] == "error".
+    non_error_status_override = load_trace_records(
+        [
+            {
+                "event_type": "llm_call",
+                "sequence_index": 0,
+                "status": "completed",
+                "attributes": {"status": "error"},
+            },
+        ],
+        task_id="task-status-non-error-override",
+    )
+    assert non_error_status_override.status == "completed"
+    assert non_error_status_override.error is None
+    assert non_error_status_override.trajectory[0].attributes["status"] == "completed"
+
+
+def test_nested_tool_call_explicit_null_result_not_overwritten() -> None:
+    explicit_tool_result = event_from_mapping(
+        {
+            "event_type": "tool_call",
+            "tool_call": {"name": "clear_cache", "tool_result": None},
+            "tool_result": "outer-tool-result",
+            "result": "outer-result",
+        }
+    )
+    assert explicit_tool_result.tool_call is not None
+    assert explicit_tool_result.tool_call.result is None
+
+    explicit_result = event_from_mapping(
+        {
+            "event_type": "tool_call",
+            "tool_call": {"name": "clear_cache", "result": None},
+            "tool_result": "outer-tool-result",
+            "result": "outer-result",
+        }
+    )
+    assert explicit_result.tool_call is not None
+    assert explicit_result.tool_call.result is None
+
+    omitted_result = event_from_mapping(
+        {
+            "event_type": "tool_call",
+            "tool_call": {"name": "clear_cache"},
+            "result": "outer-result",
+        }
+    )
+    assert omitted_result.tool_call is not None
+    assert omitted_result.tool_call.result == "outer-result"
+
+
+def test_negative_zero_duration_ms_normalized_to_positive_zero() -> None:
+    event = event_from_mapping(
+        {
+            "event_type": "span",
+            "duration_ms": -0.0,
+            "tool_call": {"name": "ping", "duration_ms": -0.0},
+        }
+    )
+
+    assert event.tool_call is not None
+    assert event.tool_call.duration_ms == 0.0
+    assert math.copysign(1.0, event.tool_call.duration_ms) == 1.0
+
+    attr_event = event_from_mapping(
+        {
+            "event_type": "span",
+            "duration_ms": -0.0,
+        }
+    )
+    duration = attr_event.attributes["duration_ms"]
+    assert duration == 0.0
+    assert math.copysign(1.0, duration) == 1.0
