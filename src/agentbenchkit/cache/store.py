@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -79,7 +80,9 @@ def _normalize_extra_keys(extra_keys: Iterable[str]) -> tuple[str, ...]:
 def _normalize_json_value(value: Any, *, _seen: set[int] | None = None) -> Any:
     """Convert mappings and sequences to plain JSON-ready containers, rejecting cycles."""
     seen = set() if _seen is None else _seen
-    if isinstance(value, str | int | float | bool) or value is None:
+    if isinstance(value, float):
+        return value + 0.0
+    if isinstance(value, str | int | bool) or value is None:
         return value
     if isinstance(value, bytes | bytearray):
         raise TypeError(f"value of type {type(value).__name__} is not JSON serializable")
@@ -139,7 +142,7 @@ def build_cache_key(
     validated_adapter_version = _require_non_empty_str(adapter_version, "adapter_version")
     payload = {
         "schema_version": CACHE_SCHEMA_VERSION,
-        "task": task.to_dict(),
+        "task": _normalize_json_value(task.to_dict()),
         "adapter_version": validated_adapter_version,
         "evaluator_config": _normalize_evaluator_config(evaluator_config),
     }
@@ -261,21 +264,41 @@ class JsonEvalCache:
     def get(self, key: str) -> EvalResult | None:
         """Return the cached :class:`EvalResult` for ``key``, or ``None`` on miss.
 
-        Missing, expired, schema-mismatched, or corrupted cache files are
-        treated safely as cache misses without raising. Invalid keys still raise
-        :class:`TypeError` or :class:`ValueError`.
+        Missing, expired, future-dated (when TTL is enabled), schema-mismatched,
+        or corrupted cache files are treated safely as cache misses without
+        raising. Invalid keys still raise :class:`TypeError` or
+        :class:`ValueError`.
         """
         path = self._entry_path(key)
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
         try:
-            if not path.is_file() or path.is_symlink():
+            if not hasattr(os, "O_NOFOLLOW") and path.is_symlink():
                 return None
-            raw_text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+            fd = os.open(path, flags)
+        except OSError:
             return None
 
         try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                raw_text = handle.read().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+        try:
             envelope = json.loads(raw_text)
-        except (json.JSONDecodeError, ValueError, TypeError):
+        except (RecursionError, ValueError, TypeError):
             return None
 
         if not isinstance(envelope, dict):
@@ -286,16 +309,17 @@ class JsonEvalCache:
             return None
 
         stored_at = envelope.get("stored_at")
-        if (
-            isinstance(stored_at, bool)
-            or not isinstance(stored_at, int | float)
-            or not math.isfinite(stored_at)
-        ):
+        if isinstance(stored_at, bool) or not isinstance(stored_at, int | float):
+            return None
+        try:
+            if not math.isfinite(stored_at):
+                return None
+        except OverflowError:
             return None
 
         if self._ttl_seconds is not None:
             now = _require_finite_float(self._clock(), "clock()")
-            if now - stored_at > self._ttl_seconds:
+            if stored_at > now or now - stored_at > self._ttl_seconds:
                 return None
 
         return _deserialize_eval_result(envelope.get("result"))
